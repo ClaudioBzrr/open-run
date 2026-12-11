@@ -147,6 +147,140 @@ public class TrackFilterTest {
     }
 
     @Test
+    public void keepsDistanceOnNoisyStraightRouteWhenDopplerSpeedIsZero() {
+        assertKeepsDistanceOnNoisyRoute(false, 0.0d);
+    }
+
+    @Test
+    public void keepsDistanceOnNoisyCurveWhenSpeedIsMissing() {
+        assertKeepsDistanceOnNoisyRoute(true, Double.NaN);
+    }
+
+    @Test
+    public void keepsDistanceWithAlternatingGpsNoise() {
+        TrackFilter filter = new TrackFilter(config);
+        double centerLatitude = -23.550520d;
+        double stepMeters = 2.0d;
+        double previousAcceptedLatitude = Double.NaN;
+        double acceptedMeters = 0;
+        double trueMeters = 0;
+        int steps = 120;
+
+        for (int step = 0; step <= steps; step++) {
+            double latitude = centerLatitude + step * stepMeters / METERS_PER_DEGREE_LAT;
+            double noisyLatitude = latitude
+                    + ((step % 2 == 0) ? 5.0d : -5.0d) / METERS_PER_DEGREE_LAT;
+            if (step > 0) {
+                trueMeters += stepMeters;
+            }
+            if (filter.accept(
+                    new RawFix(
+                            noisyLatitude,
+                            -46.633308d,
+                            760.0d,
+                            5.0d,
+                            0.0d,
+                            0.0d,
+                            EPOCH + step * 1000L
+                    ),
+                    false
+            )) {
+                if (!Double.isNaN(previousAcceptedLatitude)) {
+                    acceptedMeters += GeoMath.distanceMeters(
+                            previousAcceptedLatitude,
+                            -46.633308d,
+                            noisyLatitude,
+                            -46.633308d
+                    );
+                }
+                previousAcceptedLatitude = noisyLatitude;
+            }
+        }
+
+        assertTrue(trueMeters > 200.0d);
+        assertTrue(
+                "alternating GPS noise froze the distance: " + acceptedMeters
+                        + " of " + trueMeters,
+                acceptedMeters > trueMeters * 0.85d
+        );
+    }
+
+    private void assertKeepsDistanceOnNoisyRoute(boolean curved, double speed) {
+        TrackFilter filter = new TrackFilter(config);
+        double stepMeters = 2.0d;
+        double radiusMeters = 20.0d;
+        double stepRadians = stepMeters / radiusMeters;
+        double centerLatitude = -23.550520d;
+        double metersPerDegreeLon = METERS_PER_DEGREE_LAT
+                * Math.cos(Math.toRadians(centerLatitude));
+
+        double[] previous = null;
+        double[] previousAccepted = null;
+        double acceptedMeters = 0;
+        double trueMeters = 0;
+        int steps = 120;
+
+        for (int step = 0; step <= steps; step++) {
+            double latitude;
+            double longitude;
+            if (curved) {
+                double angle = step * stepRadians;
+                latitude = centerLatitude + radiusMeters
+                        * Math.cos(angle) / METERS_PER_DEGREE_LAT;
+                longitude = -46.633308d + radiusMeters
+                        * Math.sin(angle) / metersPerDegreeLon;
+            } else {
+                latitude = centerLatitude + step * stepMeters / METERS_PER_DEGREE_LAT;
+                longitude = -46.633308d;
+            }
+
+            // Deterministic high-frequency GPS noise, comparable to the
+            // reported accuracy. It used to make every sample fail the
+            // consecutive-fix confirmation, freezing the distance near zero.
+            double noisyLatitude = latitude
+                    + 4.0d * Math.sin(step * 1.7d) / METERS_PER_DEGREE_LAT;
+            double noisyLongitude = longitude
+                    + 4.0d * Math.sin((step + 37) * 1.7d) / metersPerDegreeLon;
+
+            if (previous != null) {
+                trueMeters += GeoMath.distanceMeters(
+                        previous[0], previous[1], latitude, longitude);
+            }
+            previous = new double[]{latitude, longitude};
+
+            if (filter.accept(
+                    new RawFix(
+                            noisyLatitude,
+                            noisyLongitude,
+                            760.0d,
+                            5.0d,
+                            speed,
+                            0.0d,
+                            EPOCH + step * 1000L
+                    ),
+                    false
+            )) {
+                if (previousAccepted != null) {
+                    acceptedMeters += GeoMath.distanceMeters(
+                            previousAccepted[0],
+                            previousAccepted[1],
+                            noisyLatitude,
+                            noisyLongitude
+                    );
+                }
+                previousAccepted = new double[]{noisyLatitude, noisyLongitude};
+            }
+        }
+
+        assertTrue(trueMeters > 200.0d);
+        assertTrue(
+                "noisy track lost too much distance: " + acceptedMeters
+                        + " of " + trueMeters,
+                acceptedMeters > trueMeters * 0.85d
+        );
+    }
+
+    @Test
     public void stopsAddingDistanceWhenMovementEnds() {
         TrackFilter filter = new TrackFilter(config);
         double latitude = -23.550520d;

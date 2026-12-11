@@ -213,6 +213,60 @@ public class TrackingEngineTest {
     }
 
     @Test
+    public void noisyTrackWithZeroDopplerSpeedStillAccumulatesDistance() {
+        RecordingConfig config = new RecordingConfig(
+                ActivityType.RUN,
+                30,
+                20,
+                15.0d,
+                false
+        );
+        TrackingEngine engine = newEngine(config);
+
+        double latitude = -23.55d;
+        double stepMeters = 2.0d;
+        double metersPerDegreeLon = METERS_PER_DEGREE_LAT
+                * Math.cos(Math.toRadians(latitude));
+        double trueMeters = 0;
+        int steps = 120;
+
+        for (int step = 0; step <= steps; step++) {
+            double cleanLatitude = latitude + step * stepMeters / METERS_PER_DEGREE_LAT;
+            if (step > 0) {
+                trueMeters += stepMeters;
+            }
+            // High-frequency noise comparable to the reported accuracy used
+            // to reset the consecutive-fix confirmation on every sample.
+            double noisyLatitude = cleanLatitude
+                    + 4.0d * Math.sin(step * 1.7d) / METERS_PER_DEGREE_LAT;
+            double noisyLongitude = -46.63d
+                    + 4.0d * Math.sin((step + 37) * 1.7d) / metersPerDegreeLon;
+            engine.onFix(
+                    new RawFix(
+                            noisyLatitude,
+                            noisyLongitude,
+                            760.0d,
+                            5.0d,
+                            0.0d,
+                            0.0d,
+                            START_EPOCH + step * 1_000L
+                    ),
+                    START_ELAPSED + step * 1_000L
+            );
+        }
+
+        TrackingSnapshot snapshot = engine.snapshot(
+                START_ELAPSED + steps * 1_000L,
+                START_EPOCH + steps * 1_000L
+        );
+        assertTrue(
+                "noisy track lost too much distance: "
+                        + snapshot.getDistanceMeters() + " of " + trueMeters,
+                snapshot.getDistanceMeters() > trueMeters * 0.85d
+        );
+    }
+
+    @Test
     public void createsKilometreSplits() {
         RecordingConfig config = new RecordingConfig(ActivityType.RUN, 30, 20, 20.0d, false);
         TrackingEngine engine = newEngine(config);

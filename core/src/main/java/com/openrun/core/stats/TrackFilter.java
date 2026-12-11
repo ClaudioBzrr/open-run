@@ -4,6 +4,7 @@ import com.openrun.core.model.RawFix;
 import com.openrun.core.model.RecordingConfig;
 
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Deque;
 
 /**
@@ -21,6 +22,13 @@ import java.util.Deque;
  * speed when the platform provides it, or by a consistent displacement over a
  * short time window when it does not. A stationary phone must accumulate a
  * clear displacement before the filter starts accepting segments again.</p>
+ *
+ * <p>Rejected samples never move the anchor, so the next accepted fix still
+ * carries the full displacement since the anchor. The confirmation tolerance
+ * scales with the reported accuracy: comparing consecutive raw fixes with a
+ * fixed 4-6 m tolerance made GPS noise reset the confirmation on every sample
+ * and could freeze distance for the whole activity. A median of the latest
+ * fixes provides a second, noise-resistant way to recognize real movement.</p>
  */
 public final class TrackFilter {
     private static final double MIN_SEGMENT_METERS = 1.0d;
@@ -35,6 +43,24 @@ public final class TrackFilter {
     private static final double MIN_CONFIRM_RADIUS_METERS = 10.0d;
     private static final double MAX_CONFIRM_RADIUS_METERS = 20.0d;
     private static final double CONFIRM_ACCURACY_FACTOR = 0.8d;
+
+    // Consecutive fixes used to confirm that a stationary phone really started
+    // moving. This must scale with accuracy: a fixed 4 m tolerance is smaller
+    // than normal GPS noise and makes every noisy sample restart the count.
+    private static final double MIN_CONFIRM_TOLERANCE_METERS = 6.0d;
+    private static final double MAX_CONFIRM_TOLERANCE_METERS = 25.0d;
+    private static final double CONFIRM_TOLERANCE_ACCURACY_FACTOR = 2.0d;
+
+    // A median of the latest few fixes suppresses the zig-zag of raw GPS noise
+    // while still following a real trajectory. If the median keeps moving away
+    // from the anchor, the phone is moving even when consecutive raw samples
+    // disagree with each other.
+    private static final long MEDIAN_WINDOW_MS = 5_000L;
+    private static final int MEDIAN_MIN_POINTS = 4;
+    private static final double MEDIAN_CONFIRM_FACTOR = 1.25d;
+    private static final int MEDIAN_CONFIRM_COUNT = 2;
+    private static final double MEDIAN_MIN_GROWTH_METERS = 0.5d;
+    private static final double PENDING_MEDIAN_FACTOR = 0.8d;
 
     // Window used to tell a slow walk (consistent direction) from GPS jitter
     // (wandering). The radius is the net displacement expected while moving.
@@ -55,6 +81,8 @@ public final class TrackFilter {
     private int pendingConfirmationCount;
     private boolean moving;
     private long stationarySinceMs = -1;
+    private int medianConfirmationCount;
+    private double previousMedianDistance = -1;
 
     public TrackFilter(RecordingConfig config) {
         this.config = config;
@@ -107,6 +135,9 @@ public final class TrackFilter {
         boolean speedStationary = speedKnown && fix.getSpeedMps() < SPEED_STATIONARY_MPS;
         Window windowStats = windowStats(fix);
         double requiredDistance = requiredDistance(fix);
+        double medianDistance = medianDistanceFromAnchor(fix);
+        boolean medianAllowsAdvance = medianDistance < 0
+                || medianDistance >= confirmRadius(fix) * PENDING_MEDIAN_FACTOR;
 
         if (speedMoving) {
             moving = true;
@@ -141,13 +172,17 @@ public final class TrackFilter {
                     moving = false;
                     clearPending();
                 }
-                // Do not move the anchor while the phone looks stationary:
-                // this is what stops jitter from becoming distance.
-                return false;
+                // Do not accept this sample as dense movement yet. Fall
+                // through to the confirmation path below instead of returning
+                // immediately: a noisy GPS sample (especially with a missing
+                // or misleading zero Doppler speed) must not freeze the
+                // distance for the rest of the activity. If the user has
+                // really moved beyond the confirmation radius, the anchor can
+                // still advance after a few coherent fixes.
+            } else {
+                stationarySinceMs = -1;
+                return acceptIfFar(fix, distance, requiredDistance);
             }
-
-            stationarySinceMs = -1;
-            return acceptIfFar(fix, distance, requiredDistance);
         }
 
         // Not moving yet. A full window of consistent displacement is enough
@@ -155,7 +190,8 @@ public final class TrackFilter {
         // radius so a single multipath jump cannot start a track.
         boolean windowConfirmsMovement = windowStats.ready
                 && windowStats.net >= confirmRadius(fix)
-                && windowStats.straightness >= 0.6d;
+                && windowStats.straightness >= 0.6d
+                && medianAllowsAdvance;
         if (windowConfirmsMovement) {
             moving = true;
             stationarySinceMs = -1;
@@ -163,7 +199,18 @@ public final class TrackFilter {
             return acceptIfFar(fix, distance, requiredDistance);
         }
 
-        if (distance >= confirmRadius(fix)) {
+        // Raw consecutive fixes can disagree by more than the confirmation
+        // tolerance when GPS noise is high. A sustained displacement of the
+        // median position is much stronger evidence of real movement than any
+        // single sample, so use it as a second chance to advance the anchor.
+        if (acceptWhenMedianMoves(fix, distance, requiredDistance, medianDistance)) {
+            return true;
+        }
+
+        // Do not let a few raw outliers advance the anchor while the median
+        // is still sitting near it. This is what keeps a stationary phone from
+        // accumulating distance when the accuracy-scaled tolerance is wide.
+        if (distance >= confirmRadius(fix) && medianAllowsAdvance) {
             if (pending == null) {
                 pending = fix;
                 pendingConfirmationCount = 1;
@@ -175,7 +222,7 @@ public final class TrackFilter {
                     fix.getLatitude(),
                     fix.getLongitude()
             );
-            if (pendingDistance > Math.max(4.0d, requiredDistance * 2.0d)) {
+            if (pendingDistance > confirmationToleranceMeters(fix)) {
                 pending = fix;
                 pendingConfirmationCount = 1;
                 return false;
@@ -200,7 +247,88 @@ public final class TrackFilter {
             return false;
         }
         lastAccepted = fix;
+        resetMedianConfirmation();
         return true;
+    }
+
+    private boolean acceptWhenMedianMoves(RawFix fix,
+                                          double distance,
+                                          double requiredDistance,
+                                          double medianDistance) {
+        if (medianDistance < 0) {
+            resetMedianConfirmation();
+            return false;
+        }
+
+        double threshold = confirmRadius(fix) * MEDIAN_CONFIRM_FACTOR;
+        boolean growing = previousMedianDistance < 0
+                || medianDistance >= previousMedianDistance + MEDIAN_MIN_GROWTH_METERS;
+        if (medianDistance < threshold || !growing) {
+            resetMedianConfirmation();
+            return false;
+        }
+
+        previousMedianDistance = medianDistance;
+        medianConfirmationCount++;
+        if (medianConfirmationCount < MEDIAN_CONFIRM_COUNT) {
+            return false;
+        }
+        if (!acceptIfFar(fix, distance, requiredDistance)) {
+            resetMedianConfirmation();
+            return false;
+        }
+
+        clearPending();
+        moving = true;
+        stationarySinceMs = -1;
+        return true;
+    }
+
+    private double medianDistanceFromAnchor(RawFix fix) {
+        double[] median = medianPosition(fix);
+        if (median == null) {
+            return -1;
+        }
+        return GeoMath.distanceMeters(
+                lastAccepted.getLatitude(),
+                lastAccepted.getLongitude(),
+                median[0],
+                median[1]
+        );
+    }
+
+    private double[] medianPosition(RawFix fix) {
+        long cutoff = fix.getTimestampEpochMs() - MEDIAN_WINDOW_MS;
+        double[] latitudes = new double[window.size()];
+        double[] longitudes = new double[window.size()];
+        int count = 0;
+        for (RawFix point : window) {
+            if (point.getTimestampEpochMs() < cutoff) {
+                continue;
+            }
+            latitudes[count] = point.getLatitude();
+            longitudes[count] = point.getLongitude();
+            count++;
+        }
+        if (count < MEDIAN_MIN_POINTS) {
+            return null;
+        }
+
+        Arrays.sort(latitudes, 0, count);
+        Arrays.sort(longitudes, 0, count);
+        int middle = count / 2;
+        if (count % 2 == 0) {
+            return new double[]{
+                    (latitudes[middle - 1] + latitudes[middle]) / 2.0d,
+                    (longitudes[middle - 1] + longitudes[middle]) / 2.0d
+            };
+        }
+        return new double[]{latitudes[middle], longitudes[middle]};
+    }
+
+    private void resetMedianConfirmation() {
+        medianConfirmationCount = 0;
+        previousMedianDistance = -1;
     }
 
     private void remember(RawFix fix) {
@@ -289,6 +417,20 @@ public final class TrackFilter {
         );
     }
 
+    private double confirmationToleranceMeters(RawFix fix) {
+        double accuracy = currentAccuracy(fix);
+        if (!RawFix.isFinite(accuracy) || accuracy <= 0) {
+            return MIN_CONFIRM_TOLERANCE_METERS;
+        }
+        return Math.min(
+                MAX_CONFIRM_TOLERANCE_METERS,
+                Math.max(
+                        MIN_CONFIRM_TOLERANCE_METERS,
+                        accuracy * CONFIRM_TOLERANCE_ACCURACY_FACTOR
+                )
+        );
+    }
+
     private double currentAccuracy(RawFix fix) {
         return fix.hasAccuracy()
                 ? fix.getAccuracyMeters()
@@ -306,6 +448,7 @@ public final class TrackFilter {
         window.clear();
         moving = false;
         stationarySinceMs = -1;
+        resetMedianConfirmation();
     }
 
     /**
@@ -318,6 +461,7 @@ public final class TrackFilter {
         window.addLast(fix);
         moving = fix.hasSpeed() && fix.getSpeedMps() >= SPEED_MOVING_MPS;
         stationarySinceMs = -1;
+        resetMedianConfirmation();
     }
 
     public RawFix getLastAccepted() {
